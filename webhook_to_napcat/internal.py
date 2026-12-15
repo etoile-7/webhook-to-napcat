@@ -175,7 +175,8 @@ def _forward_durable(cfg, payload, store, request_id):
     # A transport timeout may mean QQ already accepted the message. Do not
     # blindly replay an uncertain downstream side effect inside post_json.
     outbound = replace(cfg, retries=0)
-    chunks = store.text_plan(key, split_text_for_qq(payload["summary"], cfg.chunk_size, outbound_limit=0))
+    chunks = store.text_plan(key, split_text_for_qq(payload["summary"], cfg.chunk_size,
+                                                  outbound_limit=cfg.outbound_text_max_chars))
     counts = {"confirmed": 0, "failed": 0, "uncertain": 0}
 
     def deliver(step, send):
