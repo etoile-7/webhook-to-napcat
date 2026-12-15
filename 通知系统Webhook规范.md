@@ -219,7 +219,9 @@ ito:resource-456:completed:main
 
 响应给出 `text_confirmed`、`text_failed`、`text_uncertain`，计数单位为已尝试的
 目标/正文分段步骤。目标内某段失败时，后续分段暂不尝试，其他目标继续。
-`deliveries` 同样只统计已确认正文步骤。重复完成请求返回原回执并加
+`deliveries` 同样只统计已确认正文步骤。接收端开启 `NAPCAT_MUTE_PRIVATE_QQ` 时，
+发往该私聊 QQ 的步骤按配置跳过、不调用 NapCat：它们计入 `text_confirmed`（不计入
+`deliveries`），数量另见 `text_muted`，因此只发给该 QQ 的通知仍得到 `forwarded`。重复完成请求返回原回执并加
 `duplicate=true`，不能只凭 duplicate 判定所有收件人已收到。
 
 `attachment_failures` 单独报告附件解码、保存或发送失败。正文先于附件处理，

@@ -232,7 +232,7 @@ def main() -> int:
     cfg = parse_args()
     server = ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), WebhookHandler)
     server.cfg = cfg  # type: ignore[attr-defined]
-    print(json.dumps({"status": "listening", "host": cfg.listen_host, "port": cfg.listen_port, "path": cfg.path}, ensure_ascii=False))
+    print(json.dumps({"status": "listening", "host": cfg.listen_host, "port": cfg.listen_port, "path": cfg.path, "mute_private_qq": cfg.mute_private}, ensure_ascii=False))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

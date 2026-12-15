@@ -24,6 +24,7 @@
 | `NAPCAT_TOKEN_MODE` | `header` 或 `query` |
 | `NAPCAT_PRIVATE_QQ` | 默认 QQ 私聊目标 |
 | `NAPCAT_GROUP_QQ` | 默认 QQ 群目标 |
+| `NAPCAT_MUTE_PRIVATE_QQ` | `true` 时不再向 `NAPCAT_PRIVATE_QQ` 这个 QQ 发送任何消息，默认 `false`；也可用 `--mute-private-qq` / `--no-mute-private-qq` |
 | `NAPCAT_TIMEOUT` | NapCat 请求超时，默认 `10` |
 | `NAPCAT_RETRIES` | NapCat 请求重试次数，默认 `5` |
 | `QQ_CHUNK_SIZE` | QQ 文本拆分长度，默认 `280` |
@@ -36,6 +37,12 @@ ito 内部通知的投递回执保存在 `WEBHOOK_MEDIA_DIR/delivery/receipts.sq
 请持久挂载整个媒体目录。回执不会按时间自动过期；删除该目录会丢失去重依据。
 内部通知逐目标、逐文本分段记录结果，不使用 `NAPCAT_RETRIES` 进行盲目重发。
 `WEBHOOK_OUTBOUND_TEXT_MAX_CHARS` 不截断内部通知的完整摘要。
+
+开启 `NAPCAT_MUTE_PRIVATE_QQ` 后，凡是发往 `NAPCAT_PRIVATE_QQ` 的私聊（ito 的 `user`
+目标和其他通知的默认私聊目标）都不会调用 NapCat；其他私聊和群目标照常发送。
+请求仍照常接收，`requests-*.jsonl` 入站记录与原来完全一致，供读取日志的其他程序继续使用。
+被静音的正文分段计入 `text_confirmed`，并另外在 `text_muted` 中列出，发送端因此不会重试。
+设置了该开关却没有 `NAPCAT_PRIVATE_QQ` 时，服务拒绝启动。
 
 ## Docker Compose
 

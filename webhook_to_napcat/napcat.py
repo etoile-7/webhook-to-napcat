@@ -151,6 +151,9 @@ def build_napcat_request(
     private_endpoint: str = "/send_private_msg",
     group_endpoint: str = "/send_group_msg",
 ) -> tuple[str, dict[str, str], dict[str, int]]:
+    if cfg.mutes(target.kind, target.id):
+        # Last line of defence: callers skip muted targets before getting here.
+        raise RuntimeError("target is muted by configuration")
     base_url = cfg.napcat_base_url.rstrip("/")
     if target.kind == "private":
         endpoint = private_endpoint

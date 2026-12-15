@@ -273,6 +273,7 @@ def _forward_durable(cfg, payload, store, request_id):
     chunks = store.text_plan(key, split_summary(payload["summary"], cfg.chunk_size,
                                                 outbound_limit=cfg.outbound_text_max_chars))
     counts = {"confirmed": 0, "failed": 0, "uncertain": 0}
+    muted = 0
     # Inline images are part of the text messages, so they are prepared first.
     inline_images, fallbacks, attachment_failures = prepare_inline_images(cfg, payload, request_id)
 
@@ -296,6 +297,14 @@ def _forward_durable(cfg, payload, store, request_id):
     for target in targets:
         for index, chunk in enumerate(chunks):
             step = f"text:{target.kind}:{target.id}:{index}"
+            if cfg.mutes(target.kind, target.id):
+                # Muted by configuration: nothing is sent, and the step counts as
+                # done so producers do not retry. The request log still has it.
+                if store.state(key, step) == "pending":
+                    store.set_state(key, step, "muted")
+                counts["confirmed"] += 1
+                muted += 1
+                continue
             if INLINE_ATTACHMENT_RE.search(chunk):
                 segments = chunk_segments(chunk, inline_images, fallbacks)
                 state = deliver(step, lambda: send_segments(outbound, segments, [target]))
@@ -320,6 +329,8 @@ def _forward_durable(cfg, payload, store, request_id):
                 attachment_failures += 1
                 continue
             for target in targets:
+                if cfg.mutes(target.kind, target.id):
+                    continue
                 step = f"attachment:{target.kind}:{target.id}:{index}"
                 if saved.is_image:
                     uri = file_to_base64_uri(saved.internal_path)
@@ -339,8 +350,9 @@ def _forward_durable(cfg, payload, store, request_id):
     status = 409 if state == "uncertain" else 502 if counts["failed"] else 200
     body = {"ok": state == "forwarded", "state": state, "route": "ito",
             "request_id": request_id, "targets": len(targets),
-            "deliveries": counts["confirmed"], "text_confirmed": counts["confirmed"],
+            "deliveries": counts["confirmed"] - muted, "text_confirmed": counts["confirmed"],
             "text_failed": counts["failed"], "text_uncertain": counts["uncertain"],
+            "text_muted": muted,
             "attachments": len(payload["attachments"]),
             "attachment_failures": attachment_failures}
     if state in {"forwarded", "accepted_no_targets"}:

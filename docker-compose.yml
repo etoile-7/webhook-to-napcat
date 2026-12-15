@@ -40,6 +40,9 @@ services:
       NAPCAT_PRIVATE_QQ: ""
       NAPCAT_GROUP_QQ: ""
 
+      # true：不再向 NAPCAT_PRIVATE_QQ 发送任何消息（请求照常接收并记录日志，回执仍为成功）
+      NAPCAT_MUTE_PRIVATE_QQ: "false"
+
       # 调用 NapCat HTTP API 时的超时和重试次数
       NAPCAT_TIMEOUT: "10"
       NAPCAT_RETRIES: "5"

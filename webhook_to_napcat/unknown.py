@@ -37,8 +37,10 @@ def handle_unknown_notification(
     else:
         text = render_unknown_text(payload)
 
-    targets = default_targets(cfg)
-    if not targets:
+    configured = default_targets(cfg)
+    targets = [target for target in configured if not cfg.mutes(target.kind, target.id)]
+    muted = [target.to_log() for target in configured if cfg.mutes(target.kind, target.id)]
+    if not configured:
         record = {
             "ts": now_iso(),
             "request_id": request_id,
@@ -53,6 +55,24 @@ def handle_unknown_notification(
         append_message_log(cfg, record)
         append_error_log(cfg, {**record, "layer": "error", "stage": "routing", "error_type": "no_targets"})
         return HandlerResult(502, {"ok": False, "error": "no default NapCat targets configured", "request_id": request_id})
+
+    if not targets:
+        # Every default target is muted: accepted and logged, nothing sent.
+        record = {
+            "ts": now_iso(),
+            "request_id": request_id,
+            "layer": "message",
+            "route": "unknown",
+            "outcome": "muted",
+            "request": request_meta,
+            "auth": auth,
+            "muted": muted,
+            "forward_text": text,
+        }
+        append_message_log(cfg, record)
+        return HandlerResult(200, {"ok": True, "route": "unknown", "request_id": request_id, "chunks": 0,
+                                   "targets": 0, "deliveries": 0, "muted": len(muted),
+                                   "attachments": len(attachments)})
 
     text_report = send_text(cfg, text, targets)
     image_reports = []
@@ -72,6 +92,7 @@ def handle_unknown_notification(
         "request": request_meta,
         "auth": auth,
         "target": [target.to_log() for target in targets],
+        "muted": muted,
         "forward_text": text,
         "attachments": [attachment.log_summary() for attachment in attachments if attachment is not None],
         "image_reports": image_reports,
@@ -104,6 +125,7 @@ def handle_unknown_notification(
             "chunks": len(text_report.chunks),
             "targets": len(targets),
             "deliveries": text_report.attempted,
+            "muted": len(muted),
             "attachments": len(attachments),
         },
     )
