@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -9,7 +10,7 @@ from .config import Config
 from .logs import append_error_log, append_message_log
 from .media import PersistedMedia, decode_base64_media, file_to_base64_uri, save_media_bytes, sanitize_for_log
 from .napcat import image_segment, parse_internal_targets, send_file, send_segments, send_text
-from .utils import now_iso, safe_int, split_text_for_qq
+from .utils import now_iso, safe_int, split_text_for_qq, truncate_text
 from .delivery_store import DeliveryBusy, DeliveryConflict, DeliveryStore
 
 
@@ -22,6 +23,11 @@ REQUIRED_FIELDS = {
     "sent_at",
     "attachments",
 }
+
+
+# `{{attachment:N}}` in a summary places image attachment N inline at that point.
+INLINE_ATTACHMENT_RE = re.compile(r"\{\{attachment:(\d+)\}\}")
+MAX_INLINE_IMAGES_PER_MESSAGE = 10
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,95 @@ def persist_internal_attachment(cfg: Config, attachment: Any, request_id: str, i
     return saved, None
 
 
+def split_summary(summary: str, max_len: int, *, outbound_limit: int) -> list[str]:
+    """Split a summary into QQ messages; placeholders never straddle two messages.
+
+    Summaries without placeholders keep the original splitting exactly. With
+    placeholders, whole lines are packed while the visible text stays within
+    `max_len` and each message holds at most MAX_INLINE_IMAGES_PER_MESSAGE images.
+    """
+    if not INLINE_ATTACHMENT_RE.search(summary or ""):
+        return split_text_for_qq(summary, max_len, outbound_limit=outbound_limit)
+    text = truncate_text((summary or "").strip(), outbound_limit) or ""
+    chunks: list[str] = []
+    lines: list[str] = []
+    size = images = 0
+
+    def flush() -> None:
+        nonlocal size, images
+        chunk = "\n".join(lines).strip()
+        if chunk:
+            chunks.append(chunk)
+        lines.clear()
+        size = images = 0
+
+    for line in text.split("\n"):
+        line_images = len(INLINE_ATTACHMENT_RE.findall(line))
+        if not line_images and len(line) > max_len:
+            flush()
+            parts = split_text_for_qq(line, max_len, outbound_limit=0)
+            chunks.extend(parts[:-1])
+            line = parts[-1]
+        visible = len(INLINE_ATTACHMENT_RE.sub("", line))
+        if lines and (size + 1 + visible > max_len or images + line_images > MAX_INLINE_IMAGES_PER_MESSAGE):
+            flush()
+        size += visible + (1 if lines else 0)
+        images += line_images
+        lines.append(line)
+    flush()
+    return chunks or ["(empty)"]
+
+
+def prepare_inline_images(cfg: Config, payload: dict[str, Any], request_id: str) -> tuple[dict[int, str], dict[int, str], int]:
+    """Decode the image attachments the summary places inline.
+
+    Returns image URIs and fallback texts by attachment index, and the number of
+    referenced attachments that could not be shown as images.
+    """
+    attachments = payload["attachments"]
+    images: dict[int, str] = {}
+    fallbacks: dict[int, str] = {}
+    failures = 0
+    for index in sorted({int(m.group(1)) for m in INLINE_ATTACHMENT_RE.finditer(payload["summary"])}):
+        attachment = attachments[index] if index < len(attachments) else None
+        caption = str(attachment.get("caption") or "").strip() if isinstance(attachment, dict) else ""
+        fallbacks[index] = f"[{caption}]" if caption else "[图片]"
+        try:
+            saved, error = persist_internal_attachment(cfg, attachment, request_id, index)
+        except Exception:
+            saved, error = None, {"error": "attachment_preparation_failed"}
+        uri = file_to_base64_uri(saved.internal_path) if saved is not None and not error and saved.is_image else None
+        if uri is None:
+            failures += 1
+            continue
+        images[index] = uri
+    return images, fallbacks, failures
+
+
+def chunk_segments(chunk: str, images: dict[int, str], fallbacks: dict[int, str]) -> list[dict[str, Any]]:
+    segments: list[dict[str, Any]] = []
+
+    def text(value: str) -> None:
+        if not value:
+            return
+        if segments and segments[-1]["type"] == "text":
+            segments[-1]["data"]["text"] += value
+        else:
+            segments.append({"type": "text", "data": {"text": value}})
+
+    position = 0
+    for match in INLINE_ATTACHMENT_RE.finditer(chunk):
+        text(chunk[position:match.start()])
+        index = int(match.group(1))
+        if index in images:
+            segments.append(image_segment(images[index]))
+        else:
+            text(fallbacks.get(index, "[图片]"))
+        position = match.end()
+    text(chunk[position:])
+    return segments or [{"type": "text", "data": {"text": "(empty)"}}]
+
+
 def handle_internal_notification(
     cfg: Config,
     payload: dict[str, Any],
@@ -175,8 +270,11 @@ def _forward_durable(cfg, payload, store, request_id):
     # A transport timeout may mean QQ already accepted the message. Do not
     # blindly replay an uncertain downstream side effect inside post_json.
     outbound = replace(cfg, retries=0)
-    chunks = store.text_plan(key, split_text_for_qq(payload["summary"], cfg.chunk_size, outbound_limit=0))
+    chunks = store.text_plan(key, split_summary(payload["summary"], cfg.chunk_size,
+                                                outbound_limit=cfg.outbound_text_max_chars))
     counts = {"confirmed": 0, "failed": 0, "uncertain": 0}
+    # Inline images are part of the text messages, so they are prepared first.
+    inline_images, fallbacks, attachment_failures = prepare_inline_images(cfg, payload, request_id)
 
     def deliver(step, send):
         state = store.state(key, step)
@@ -198,16 +296,22 @@ def _forward_durable(cfg, payload, store, request_id):
     for target in targets:
         for index, chunk in enumerate(chunks):
             step = f"text:{target.kind}:{target.id}:{index}"
-            state = deliver(step, lambda: send_text(outbound, chunk, [target]))
+            if INLINE_ATTACHMENT_RE.search(chunk):
+                segments = chunk_segments(chunk, inline_images, fallbacks)
+                state = deliver(step, lambda: send_segments(outbound, segments, [target]))
+            else:
+                state = deliver(step, lambda: send_text(outbound, chunk, [target]))
             counts[state] += 1
             if state != "confirmed":
                 # Preserve order within a target; other targets still proceed.
                 break
 
-    attachment_failures = 0
-    # Text is always attempted before attachment decoding or sending.
+    # Text is always attempted before standalone attachment decoding or sending;
+    # attachments placed inline were already delivered with the text.
     if targets and counts["failed"] == 0 and counts["uncertain"] == 0:
         for index, attachment in enumerate(payload["attachments"]):
+            if index in fallbacks:
+                continue
             try:
                 saved, error = persist_internal_attachment(cfg, attachment, request_id, index)
             except Exception:

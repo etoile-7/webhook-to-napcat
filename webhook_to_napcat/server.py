@@ -25,8 +25,8 @@ def maybe_parse_json(raw: bytes) -> Any:
 def parse_body(content_type: str, raw: bytes) -> Any:
     ctype = (content_type or "").split(";")[0].strip().lower()
     if ctype == "application/json":
-        parsed = maybe_parse_json(raw)
-        return parsed if parsed is not None else raw.decode("utf-8", errors="replace")
+        # A broken JSON notification must never become a plain text message.
+        return json.loads(raw.decode("utf-8"))
     if ctype == "application/x-www-form-urlencoded":
         parsed = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
         return {key: value if len(value) != 1 else value[0] for key, value in parsed.items()}
@@ -148,9 +148,22 @@ class WebhookHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         request_id = uuid4().hex
         parsed = urllib.parse.urlparse(self.path)
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length < 0:
+                raise ValueError("negative content length")
+        except ValueError:
+            self.send_json(400, {"ok": False, "error": "invalid content length", "request_id": request_id})
+            return
         raw = self.rfile.read(length)
-        payload = parse_body(self.headers.get("Content-Type", ""), raw)
+        if len(raw) != length:
+            self.reject_body(request_id, parsed, "incomplete_body", length, len(raw))
+            return
+        try:
+            payload = parse_body(self.headers.get("Content-Type", ""), raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.reject_body(request_id, parsed, "invalid_json", length, len(raw))
+            return
         auth = evaluate_secret(self.cfg, self)
 
         if parsed.path.rstrip("/") != self.cfg.path.rstrip("/"):
@@ -202,6 +215,17 @@ class WebhookHandler(BaseHTTPRequestHandler):
         )
 
         self.send_json(result.status_code, result.body)
+
+    def reject_body(self, request_id: str, parsed: urllib.parse.ParseResult,
+                    error: str, expected: int, received: int) -> None:
+        # Do not put a malformed body's embedded base64 into logs either.
+        payload = {"body_omitted": True, "expected_bytes": expected, "received_bytes": received}
+        auth = evaluate_secret(self.cfg, self)
+        record = build_request_record(self, self.cfg, request_id, parsed, payload,
+                                      auth, "rejected", error)
+        append_request_log(self.cfg, record)
+        append_error_log(self.cfg, {**record, "layer": "error", "stage": "ingress", "error_type": error})
+        self.send_json(400, {"ok": False, "error": error, "request_id": request_id})
 
 
 def main() -> int:
