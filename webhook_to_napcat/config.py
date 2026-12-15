@@ -23,6 +23,11 @@ class Config:
     media_dir: str
     public_media_dir: str
     outbound_text_max_chars: int
+    # Never call NapCat for the private QQ in `private`; see mutes().
+    mute_private: bool = False
+
+    def mutes(self, kind: str, target_id: int) -> bool:
+        return self.mute_private and kind == "private" and self.private is not None and int(target_id) == int(self.private)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -37,6 +42,15 @@ def _env_float(name: str, default: float) -> float:
     if raw is None or raw == "":
         return default
     return float(raw)
+
+
+def _env_bool(name: str) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    raise ValueError(f"{name} must be true or false")
 
 
 def _env_target(name: str) -> int | None:
@@ -67,10 +81,19 @@ def parse_args(argv: list[str] | None = None) -> Config:
     ap.add_argument("--media-dir", default=os.getenv("WEBHOOK_MEDIA_DIR", "/app/media"))
     ap.add_argument("--public-media-dir", default=os.getenv("WEBHOOK_PUBLIC_MEDIA_DIR", "/opt/WebhookToNapcat/media"))
     ap.add_argument("--outbound-text-max-chars", type=int, default=_env_int("WEBHOOK_OUTBOUND_TEXT_MAX_CHARS", 5000))
+    ap.add_argument("--mute-private-qq", action=argparse.BooleanOptionalAction, default=None,
+                    help="do not send anything to the private QQ (NAPCAT_PRIVATE_QQ); requests are still accepted and logged")
     args = ap.parse_args(argv)
 
     private = args.private if args.private is not None else _env_target("NAPCAT_PRIVATE_QQ")
     group = args.group if args.group is not None else _env_target("NAPCAT_GROUP_QQ")
+    try:
+        mute_private = args.mute_private_qq if args.mute_private_qq is not None else _env_bool("NAPCAT_MUTE_PRIVATE_QQ")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if mute_private and private is None:
+        # Without it there is nothing to identify, so the QQ would keep receiving.
+        ap.error("muting the private QQ requires NAPCAT_PRIVATE_QQ or --private")
 
     return Config(
         listen_host=args.listen_host,
@@ -89,4 +112,5 @@ def parse_args(argv: list[str] | None = None) -> Config:
         media_dir=args.media_dir,
         public_media_dir=args.public_media_dir,
         outbound_text_max_chars=max(0, args.outbound_text_max_chars),
+        mute_private=mute_private,
     )
